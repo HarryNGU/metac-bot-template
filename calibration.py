@@ -170,3 +170,85 @@ def aggregate_and_calibrate_numeric(
         for x, p in zip(x_axis, blended.tolist())
     ]
     return NumericDistribution.from_question(calibrated_cdf, question)
+
+
+def try_parse_binary_fast(reasoning: str) -> float | None:
+    """Fast local parser for 'Probability: ZZ%' to save a parser LLM call."""
+    import re
+    matches = re.findall(r"Probability\s*:\s*(\d+(?:\.\d+)?)\s*%", reasoning, re.IGNORECASE)
+    if not matches:
+        return None
+    val = float(matches[-1])
+    if 0.0 <= val <= 100.0:
+        return max(0.01, min(0.99, val / 100.0))
+    return None
+
+
+def try_parse_multiple_choice_fast(
+    reasoning: str,
+    question: MultipleChoiceQuestion,
+) -> PredictedOptionList | None:
+    """Fast local parser for 'Option_Name: XX%' lines; falls back to LLM parser if ambiguous."""
+    import re
+    options = list(question.options)
+    if not options:
+        return None
+    tail = "\n".join(reasoning.splitlines()[-max(len(options) + 8, 15):])
+    found: dict[str, float] = {}
+    for opt in options:
+        pattern = re.compile(
+            r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Option\s+)?"
+            + re.escape(opt)
+            + r"(?:\*\*)?\s*:\s*(\d+(?:\.\d+)?)\s*%?",
+            re.IGNORECASE,
+        )
+        m = list(pattern.finditer(tail))
+        if not m:
+            return None
+        found[opt] = float(m[-1].group(1))
+    total = sum(found.values())
+    if total <= 0:
+        return None
+    # Accept either 0-100 percentages or 0-1 decimals.
+    scale = 100.0 if total > 1.5 else 1.0
+    probs = {k: max(0.0, v / scale) for k, v in found.items()}
+    s = sum(probs.values())
+    if not (0.85 <= s <= 1.15):
+        return None
+    return PredictedOptionList(
+        predicted_options=[
+            PredictedOption(option_name=opt, probability=probs[opt] / s)
+            for opt in options
+        ]
+    )
+
+
+def try_parse_numeric_fast(
+    reasoning: str,
+    question: NumericQuestion,
+) -> NumericDistribution | None:
+    """Fast local parser for 'Percentile XX: value' lines; falls back to LLM parser on any ambiguity."""
+    import re
+    tail = "\n".join(reasoning.splitlines()[-20:])
+    target_pcts = (10, 20, 40, 60, 80, 90)
+    parsed: list[Percentile] = []
+    for p in target_pcts:
+        m = list(
+            re.finditer(
+                rf"Percentile\s+{p}\s*:\s*([+-]?\d[\d,]*(?:\.\d+)?)",
+                tail,
+                re.IGNORECASE,
+            )
+        )
+        if not m:
+            return None
+        val = float(m[-1].group(1).replace(",", ""))
+        parsed.append(Percentile(percentile=p / 100.0, value=val))
+    # Must be strictly increasing and within reasonable range.
+    for i in range(1, len(parsed)):
+        if parsed[i].value <= parsed[i - 1].value:
+            return None
+    try:
+        return NumericDistribution.from_question(parsed, question)
+    except Exception:
+        return None

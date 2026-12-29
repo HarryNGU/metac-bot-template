@@ -50,7 +50,7 @@ FORECASTER_MODEL_CHAINS: tuple[tuple[str, ...], ...] = (
 )
 
 REQUEST_INTERVAL_SECONDS = 5.0  # At most 12 requests/minute across all roles.
-MAX_REQUESTS_PER_RUN = 420
+MAX_REQUESTS_PER_RUN = 90
 FRONTIER_SOFT_CAP_PER_RUN = 18  # Stay safely inside ~20 RPD per frontier model.
 
 

@@ -17,6 +17,9 @@ from calibration import (
     aggregate_and_calibrate_binary,
     aggregate_and_calibrate_multiple_choice,
     aggregate_and_calibrate_numeric,
+    try_parse_binary_fast,
+    try_parse_multiple_choice_fast,
+    try_parse_numeric_fast,
 )
 from free_research import (
     _parse_queries_from_llm,
@@ -173,5 +176,13 @@ if __name__ == "__main__":
     test_numeric_calibration()
     test_heading_sanitization_and_first_rationale()
     test_budget_fallback_logic()
+    assert try_parse_binary_fast("Reasoning...\nProbability: 62.5%") == 0.625
+    mc_q = MultipleChoiceQuestion(question_text="Q", options=["Democratic Party", "Republican Party", "Other"])
+    mc_fast = try_parse_multiple_choice_fast("Democratic Party: 52%\nRepublican Party: 45%\nOther: 3%", mc_q)
+    assert mc_fast is not None and abs(sum(o.probability for o in mc_fast.predicted_options) - 1.0) < 1e-6
+    num_q = NumericQuestion(question_text="N", upper_bound=100, lower_bound=0, open_upper_bound=True, open_lower_bound=True, unit_of_measure="u")
+    num_fast = try_parse_numeric_fast("Percentile 10: 10\nPercentile 20: 20\nPercentile 40: 40\nPercentile 60: 60\nPercentile 80: 80\nPercentile 90: 90", num_q)
+    assert num_fast is not None and len(num_fast.get_cdf()) == 201
+    print("PASS test_fast_local_parsers")
     test_query_parser_and_live_free_sources()
     print("\nALL OFFLINE + LIVE-SOURCE TESTS PASSED!")

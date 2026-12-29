@@ -45,6 +45,9 @@ from calibration import (
     aggregate_and_calibrate_binary,
     aggregate_and_calibrate_multiple_choice,
     aggregate_and_calibrate_numeric,
+    try_parse_binary_fast,
+    try_parse_multiple_choice_fast,
+    try_parse_numeric_fast,
 )
 from free_research import run_free_multi_source_research, sanitize_markdown_headings
 from gemini_free import FreeGeminiLlm, FreeQuotaError, budget
@@ -267,11 +270,10 @@ class SpringTemplateBot2027(ForecastBot):
             f"### Forecaster Lens: {FORECASTER_PERSONAS[slot][0]} ({llm.model})\n\n{reasoning}"
         )
         logger.info("Reasoning for URL %s (slot=%d, model=%s)", question.page_url, slot, llm.model)
-        # Fast deterministic regex parse first (saves 1 LLM call per binary forecast).
-        matches = re.findall(r"Probability\s*:\s*(\d+(?:\.\d+)?)\s*%", reasoning, re.IGNORECASE)
-        if matches:
-            pct = float(matches[-1])
-            decimal_pred = max(0.01, min(0.99, pct / 100.0))
+        # Fast deterministic local parse first (saves 1 LLM call per binary forecast).
+        fast_pred = try_parse_binary_fast(reasoning)
+        if fast_pred is not None:
+            decimal_pred = fast_pred
         else:
             parsing_instructions = clean_indents(
                 f"""
@@ -364,13 +366,15 @@ class SpringTemplateBot2027(ForecastBot):
         reasoning = sanitize_markdown_headings(
             f"### Forecaster Lens: {FORECASTER_PERSONAS[slot][0]} ({llm.model})\n\n{reasoning}"
         )
-        predicted_option_list: PredictedOptionList = await structure_output(
-            text_to_structure=reasoning,
-            output_type=PredictedOptionList,
-            model=self.get_llm("parser", "llm"),
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
+        predicted_option_list = try_parse_multiple_choice_fast(reasoning, question)
+        if predicted_option_list is None:
+            predicted_option_list = await structure_output(
+                text_to_structure=reasoning,
+                output_type=PredictedOptionList,
+                model=self.get_llm("parser", "llm"),
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=parsing_instructions,
+            )
         logger.info(
             "Forecasted URL %s (slot=%d) with MC prediction: %s.",
             question.page_url,
@@ -470,14 +474,16 @@ class SpringTemplateBot2027(ForecastBot):
             - Turn any values that are in scientific notation into regular numbers.
             """
         )
-        percentile_list: list[Percentile] = await structure_output(
-            reasoning,
-            list[Percentile],
-            model=self.get_llm("parser", "llm"),
-            additional_instructions=parsing_instructions,
-            num_validation_samples=self._structure_output_validation_samples,
-        )
-        prediction = NumericDistribution.from_question(percentile_list, question)
+        prediction = try_parse_numeric_fast(reasoning, question)
+        if prediction is None:
+            percentile_list: list[Percentile] = await structure_output(
+                reasoning,
+                list[Percentile],
+                model=self.get_llm("parser", "llm"),
+                additional_instructions=parsing_instructions,
+                num_validation_samples=self._structure_output_validation_samples,
+            )
+            prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             "Forecasted URL %s (slot=%d) with numeric percentiles: %s.",
             question.page_url,
