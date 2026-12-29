@@ -14,9 +14,38 @@ from forecasting_tools.ai_models.resource_managers.hard_limit_manager import (
 
 logger = logging.getLogger(__name__)
 
-FREE_GEMINI_MODEL = "gemini/gemini-3.5-flash-lite"
-REQUEST_INTERVAL_SECONDS = 6.0  # At most 10 requests/minute, shared by every role.
-MAX_REQUESTS_PER_RUN = 450
+# High-volume free-tier utility model (~500 RPD free on Google AI Studio).
+UTILITY_GEMINI_MODEL = "gemini/gemini-3.5-flash-lite"
+# Kept for backwards compatibility with any external imports.
+FREE_GEMINI_MODEL = UTILITY_GEMINI_MODEL
+
+# Distinct free-tier frontier/flagship Flash models. Each has its own separate
+# free-tier RPD quota (~20 RPD/model on Google AI Studio), giving ~60-80 free
+# frontier forecast calls per day across the pool while automatically falling
+# back to flash-lite if a model hits its daily cap or is unavailable.
+FORECASTER_MODEL_CHAINS: tuple[tuple[str, ...], ...] = (
+    (
+        "gemini/gemini-helium",
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.6-flash",
+        UTILITY_GEMINI_MODEL,
+    ),
+    (
+        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.6-flash",
+        UTILITY_GEMINI_MODEL,
+    ),
+    (
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.6-flash",
+        UTILITY_GEMINI_MODEL,
+    ),
+)
+
+REQUEST_INTERVAL_SECONDS = 5.0  # At most 12 requests/minute across all roles.
+MAX_REQUESTS_PER_RUN = 420
+FRONTIER_SOFT_CAP_PER_RUN = 18  # Stay safely inside ~20 RPD per frontier model.
 
 
 class FreeQuotaError(HardLimitExceededError):
@@ -26,6 +55,8 @@ class FreeQuotaError(HardLimitExceededError):
 class RequestBudget:
     def __init__(self) -> None:
         self.requests = 0
+        self.requests_by_model: dict[str, int] = {}
+        self.disabled_models: dict[str, str] = {}
         self.next_request = 0.0
         self.stopped: str | None = None
         self.locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -36,69 +67,156 @@ class RequestBudget:
             self.locks[loop] = asyncio.Lock()
         return self.locks[loop]
 
+    def disable_model(self, model: str, reason: str) -> None:
+        if model not in self.disabled_models:
+            self.disabled_models[model] = reason
+            logger.warning("Disabling model %s for rest of run: %s", model, reason)
+
+    def pick_available_model(self, chain: tuple[str, ...]) -> str | None:
+        for model in chain:
+            if model in self.disabled_models:
+                continue
+            if (
+                model != UTILITY_GEMINI_MODEL
+                and self.requests_by_model.get(model, 0) >= FRONTIER_SOFT_CAP_PER_RUN
+            ):
+                self.disable_model(
+                    model,
+                    f"Reached per-run soft cap ({FRONTIER_SOFT_CAP_PER_RUN}) to preserve free RPD.",
+                )
+                continue
+            return model
+        return None
+
+    def summary(self) -> str:
+        parts = [f"{m}={c}" for m, c in sorted(self.requests_by_model.items())]
+        disabled = (
+            f" | disabled: {list(self.disabled_models.keys())}"
+            if self.disabled_models
+            else ""
+        )
+        return f"total={self.requests} ({', '.join(parts) or 'none'}){disabled}"
+
 
 budget = RequestBudget()
 
 
-class FreeGeminiLlm(GeneralLlm):
-    """Gemini model restricted to the free-tier model, with shared pacing."""
+def _is_daily_rate_limit(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return bool(
+        re.search(
+            r"per.?day|daily|requests per day|\brpd\b|generaterequestsperday",
+            message,
+        )
+    )
 
-    def __init__(self) -> None:
+
+class FreeGeminiLlm(GeneralLlm):
+    """Quota-aware free-tier Gemini client with per-model fallback chains."""
+
+    def __init__(self, role: str = "utility", slot: int = 0) -> None:
+        self.role = role
+        self.slot = slot
+        if role == "forecaster":
+            self.model_chain = FORECASTER_MODEL_CHAINS[
+                slot % len(FORECASTER_MODEL_CHAINS)
+            ]
+        else:
+            self.model_chain = (UTILITY_GEMINI_MODEL,)
+
         kwargs: dict[str, Any] = {}
         key = os.getenv("GEMINI_API_KEY", "").strip()
         if key:
-            # Explicitly use the requested key, even if GOOGLE_API_KEY also exists.
+            # Explicitly use GEMINI_API_KEY even if GOOGLE_API_KEY is also set.
             kwargs["api_key"] = key
+
         super().__init__(
-            model=FREE_GEMINI_MODEL,
+            model=self.model_chain[0],
             temperature=None,
-            timeout=160,
+            timeout=180,
             allowed_tries=2,
             num_retries=0,
             **kwargs,
         )
 
-    async def _call_litellm(self, prompt):
-        if budget.stopped:
-            raise FreeQuotaError(budget.stopped)
-        async with budget.lock():
-            while True:
-                if budget.stopped:
-                    raise FreeQuotaError(budget.stopped)
-                if budget.requests >= MAX_REQUESTS_PER_RUN:
-                    budget.stopped = (
-                        f"Free Gemini request limit for this run reached "
-                        f"({MAX_REQUESTS_PER_RUN}). Remaining questions will be "
-                        "left for a later scheduled run."
-                    )
-                    raise FreeQuotaError(budget.stopped)
-                delay = budget.next_request - time.monotonic()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                    continue
-                budget.requests += 1
-                budget.next_request = time.monotonic() + REQUEST_INTERVAL_SECONDS
-                break
+    async def _call_litellm(self, prompt: Any) -> Any:
+        while True:
+            if budget.stopped:
+                raise FreeQuotaError(budget.stopped)
 
-        # Another in-flight request may have exhausted the quota.
-        if budget.stopped:
-            raise FreeQuotaError(budget.stopped)
-        try:
-            return await super()._call_litellm(prompt)
-        except (litellm.AuthenticationError, litellm.PermissionDeniedError) as e:
-            budget.stopped = (
-                f"Gemini rejected the API key or permissions ({type(e).__name__}). "
-                "Check the GEMINI_API_KEY secret."
-            )
-            raise FreeQuotaError(budget.stopped) from e
-        except litellm.RateLimitError as e:
-            message = str(e).lower()
-            if re.search(r"per.?day|daily|requests per day|\brpd\b", message):
+            async with budget.lock():
+                while True:
+                    if budget.stopped:
+                        raise FreeQuotaError(budget.stopped)
+                    if budget.requests >= MAX_REQUESTS_PER_RUN:
+                        budget.stopped = (
+                            f"Free Gemini request limit for this run reached "
+                            f"({MAX_REQUESTS_PER_RUN}). Remaining questions will be "
+                            "left for a later scheduled run."
+                        )
+                        raise FreeQuotaError(budget.stopped)
+
+                    chosen = budget.pick_available_model(self.model_chain)
+                    if chosen is None:
+                        budget.stopped = (
+                            "All configured free Gemini models are exhausted or "
+                            "unavailable for this run. Remaining questions will be "
+                            "retried after daily quota resets at midnight Pacific."
+                        )
+                        raise FreeQuotaError(budget.stopped)
+
+                    delay = budget.next_request - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                        continue
+
+                    self.model = chosen
+                    budget.requests += 1
+                    budget.requests_by_model[chosen] = (
+                        budget.requests_by_model.get(chosen, 0) + 1
+                    )
+                    budget.next_request = time.monotonic() + REQUEST_INTERVAL_SECONDS
+                    break
+
+            if budget.stopped:
+                raise FreeQuotaError(budget.stopped)
+
+            try:
+                return await super()._call_litellm(prompt)
+            except litellm.AuthenticationError as e:
                 budget.stopped = (
-                    "Gemini free-tier daily quota reached. Remaining unforecasted "
-                    "questions will be retried by a later scheduled run after the "
-                    "quota resets at midnight Pacific time."
+                    f"Gemini rejected the API key ({type(e).__name__}). "
+                    "Check the GEMINI_API_KEY secret."
                 )
                 raise FreeQuotaError(budget.stopped) from e
-            budget.next_request = max(budget.next_request, time.monotonic() + 60.0)
-            raise
+            except (
+                litellm.NotFoundError,
+                litellm.PermissionDeniedError,
+                litellm.BadRequestError,
+            ) as e:
+                # Model may not exist on this key/tier; fall back to next model.
+                budget.disable_model(chosen, f"{type(e).__name__}: {str(e)[:160]}")
+                if budget.pick_available_model(self.model_chain) is not None:
+                    continue
+                if isinstance(e, litellm.PermissionDeniedError):
+                    budget.stopped = (
+                        f"Gemini denied access on all models ({type(e).__name__}). "
+                        "Check the GEMINI_API_KEY secret."
+                    )
+                    raise FreeQuotaError(budget.stopped) from e
+                raise
+            except litellm.RateLimitError as e:
+                if _is_daily_rate_limit(e):
+                    budget.disable_model(chosen, "Daily RPD quota reached")
+                    if budget.pick_available_model(self.model_chain) is not None:
+                        continue
+                    budget.stopped = (
+                        "Gemini free-tier daily quota reached across all models. "
+                        "Remaining questions will be retried after midnight Pacific."
+                    )
+                    raise FreeQuotaError(budget.stopped) from e
+                # Per-minute RPM limit: back off and let GeneralLlm retry.
+                budget.next_request = max(
+                    budget.next_request, time.monotonic() + 60.0
+                )
+                raise

@@ -3,7 +3,7 @@ import asyncio
 import logging
 import weakref
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 import dotenv
 
@@ -18,8 +18,12 @@ from bot_helpers import (
 silence_noisy_dependencies()
 
 from forecasting_tools import (
-    AskNewsSearcher,
+    BinaryPrediction,
     BinaryQuestion,
+    ConditionalPrediction,
+    ConditionalQuestion,
+    DatePercentile,
+    DateQuestion,
     ForecastBot,
     GeneralLlm,
     MetaculusClient,
@@ -27,300 +31,241 @@ from forecasting_tools import (
     MultipleChoiceQuestion,
     NumericDistribution,
     NumericQuestion,
-    DateQuestion,
-    DatePercentile,
     Percentile,
-    ConditionalQuestion,
-    ConditionalPrediction,
-    PredictionTypes,
-    PredictionAffirmed,
-    BinaryPrediction,
     PredictedOptionList,
+    PredictionAffirmed,
+    PredictionTypes,
     ReasonedPrediction,
-    SmartSearcher,
     clean_indents,
     structure_output,
 )
-from integrations.keenable_searcher import KeenableSearcher
+
+from calibration import (
+    aggregate_and_calibrate_binary,
+    aggregate_and_calibrate_multiple_choice,
+    aggregate_and_calibrate_numeric,
+)
+from free_research import run_free_multi_source_research, sanitize_markdown_headings
 from gemini_free import FreeGeminiLlm, FreeQuotaError, budget
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
+# Three complementary analytical lenses for the 3-model ensemble.
+FORECASTER_PERSONAS: tuple[tuple[str, str], ...] = (
+    (
+        "Outside-View & Base-Rate Anchor",
+        "Anchor first on historical base rates and reference classes BEFORE looking at "
+        "recent headlines. Ask: 'How often does an event in this class happen over this "
+        "exact time horizon?' Only adjust from the base rate when evidence is strong, "
+        "specific, and verifiable.",
+    ),
+    (
+        "Market & Catalyst Synthesizer",
+        "Focus on live prediction market odds (Polymarket, Manifold, related Metaculus "
+        "questions if relevant), concrete upcoming catalysts before the resolution date, "
+        "and exact resolution criteria wording. Treat liquid real-money market prices as "
+        "informative priors unless you find concrete, newer evidence they have not priced in.",
+    ),
+    (
+        "Devil's Advocate & Tail-Risk Analyst",
+        "Explicitly challenge the consensus narrative and run a pre-mortem: 'If the "
+        "obvious forecast turns out dead wrong, what happened?' Guard ruthlessly against "
+        "overconfidence, narrow numeric intervals, and hidden resolution-criteria traps.",
+    ),
+)
+
 
 class SpringTemplateBot2027(ForecastBot):
     """
-    This is the template bot for the Spring 2027 FutureEval Bot Tournament.
-    This is a copy of what is used by Metaculus to run the Metac Bots in our benchmark, provided as a template for new bot makers.
-    This template is given as-is, and is use-at-your-own-risk.
-    We have covered most test cases in forecasting-tools it may be worth double checking key components locally.
-    So far our track record has been 1 mentionable bug per season (affecting forecasts for 1-2% of total questions)
+    Upgraded zero-cost FutureEval Spring 2027 & MiniBench forecasting bot (serginbot).
 
-    This bot is identical to FallTemplateBot2026.
-
-    The main entry point of this bot is `bot.forecast_on_tournament(tournament_id)` in the parent class.
-    See the script at the bottom of the file for more details on how to run the bot.
-    Ignoring the finer details, the general flow is:
-    - Load questions from Metaculus
-    - For each question
-        - Execute run_research a number of times equal to research_reports_per_question
-        - Execute respective run_forecast function `predictions_per_research_report * research_reports_per_question` times
-        - Aggregate the predictions
-        - Submit prediction (if publish_reports_to_metaculus is True)
-    - Return a list of ForecastReport objects
-
-    Alternatively, you can use the MetaculusClient to make a custom filter of questions to forecast on
-    and forecast them with `bot.forecast_questions(questions)`
-
-    Only the research and forecast functions need to be implemented in ForecastBot subclasses,
-    though you may want to override other ForecastBot functions.
-    In this example, you can change the prompts to be whatever you want since,
-    structure_output uses an LLM to intelligently reformat the output into the needed structure.
-
-    By default (i.e. 'tournament' mode), when you run this script, it will forecast on any open questions in the
-    primary bot tournament and MiniBench. If you want to forecast on only one or the other, you can remove one
-    of them from the 'tournament' mode code at the bottom of the file.
-
-    You can experiment with what models work best with your bot by using the `llms` parameter when initializing the bot.
-    You can initialize the bot with any number of models. For example,
-    ```python
-    my_bot = MyBot(
-        ...
-        llms={  # choose your model names or GeneralLlm llms here, otherwise defaults will be chosen for you
-            "default": GeneralLlm(
-                model="gemini/gemini-3.5-flash-lite", # (see docs for litellm)
-                timeout=160,
-                allowed_tries=2,
-            ),
-            "summarizer": "gemini/gemini-3.5-flash-lite",
-            "researcher": "asknews/news-summaries",
-            "parser": "gemini/gemini-3.5-flash-lite",
-        },
-    )
-    ```
-
-    Then you can access the model in custom functions like this:
-    ```python
-    research_strategy = self.get_llm("researcher", "model_name")
-    if research_strategy == "asknews/news-summaries":
-        ...
-    # OR
-    summarizer = await self.get_llm("summarizer", "llm").invoke(prompt)
-    # OR
-    reasoning = await self.get_llm("default", "llm").invoke(prompt)
-    ```
-
-    If you end up having trouble with rate limits and want to try a more sophisticated rate limiter try:
-    ```python
-    from forecasting_tools import RefreshingBucketRateLimiter
-    rate_limiter = RefreshingBucketRateLimiter(
-        capacity=2,
-        refresh_rate=1,
-    ) # Allows 1 request per second on average with a burst of 2 requests initially. Set this as a class variable
-    await self.rate_limiter.wait_till_able_to_acquire_resources(1) # 1 because it's consuming 1 request (use more if you are adding a token limit)
-    ```
-    FreeGeminiLlm paces requests across all roles to stay within free-tier limits.
+    Key upgrades over the stock template (all $0 / free-tier):
+    1. 6-source keyless parallel research (Keenable web, Bing News RSS, Polymarket,
+       Manifold, Related public Metaculus questions, Wikipedia) synthesized into a
+       date-stamped superforecaster dossier.
+    2. 3-model free-tier frontier ensemble (gemini-helium, gemini-4-hydrogen,
+       gemini-3.8-flash with automatic quota-aware fallback to gemini-3.6-flash and
+       gemini-3.5-flash-lite), using flash-lite (~500 RPD) for utility roles.
+    3. Distinct analytical personas per ensemble run (Base Rate, Market/Catalyst,
+       Devil's Advocate) with structured superforecaster prompting.
+    4. Empirically grounded calibration: logit-mean + shrinkage + [2%, 98%] clamping
+       for binary, floor + shrinkage for multiple choice, and linear-pool mean CDF +
+       8% uniform tail protection for numeric/discrete/date questions.
+    5. Markdown heading sanitization so ForecastReport.first_rationale always parses cleanly.
     """
 
-    _max_concurrent_questions = (
-        1  # Set this to whatever works for your search-provider/ai-model rate limits
-    )
-    _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
+    _max_concurrent_questions = 1
+    _concurrency_limiter: asyncio.Semaphore | None = None
+    _concurrency_limiter_loops: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
     _structure_output_validation_samples = 1
-    _question_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
-    def __init__(self, **kwargs):
-        # All roles use Gemini, including when the bot is constructed directly.
-        kwargs.setdefault(
-            "llms",
-            {
-                role: FreeGeminiLlm()
-                for role in ("default", "summarizer", "researcher", "parser")
-            },
-        )
+    def __init__(self, **kwargs: Any):
         super().__init__(**kwargs)
+        self._prediction_slot_counters: dict[str, int] = {}
+
+    def _next_forecaster_slot(self, question: MetaculusQuestion) -> int:
+        key = question.page_url or question.question_text
+        slot = self._prediction_slot_counters.get(key, 0)
+        self._prediction_slot_counters[key] = slot + 1
+        return slot % len(FORECASTER_PERSONAS)
+
+    def _get_forecaster_llm(self, slot: int) -> GeneralLlm:
+        role_name = f"forecaster_{slot % 3}"
+        try:
+            return self.get_llm(role_name, "llm")
+        except Exception:
+            return self.get_llm("default", "llm")
 
     @classmethod
-    def _llm_config_defaults(cls):
+    def _llm_config_defaults(cls) -> dict[str, str | GeneralLlm | None]:
         return {
-            role: FreeGeminiLlm()
-            for role in ("default", "summarizer", "researcher", "parser")
+            "default": FreeGeminiLlm(role="forecaster", slot=0),
+            "forecaster_0": FreeGeminiLlm(role="forecaster", slot=0),
+            "forecaster_1": FreeGeminiLlm(role="forecaster", slot=1),
+            "forecaster_2": FreeGeminiLlm(role="forecaster", slot=2),
+            "utility": FreeGeminiLlm(role="utility"),
+            "parser": FreeGeminiLlm(role="utility"),
+            "summarizer": FreeGeminiLlm(role="utility"),
+            "researcher": None,
         }
 
-    async def _run_individual_question_with_error_propagation(self, question):
-        # Finish and publish one question before starting the next one.
+    async def _run_individual_question_with_error_propagation(
+        self, question: MetaculusQuestion
+    ):
+        # Match forecasting-tools's semaphore pattern, but keep one per event loop.
         loop = asyncio.get_running_loop()
-        if loop not in self._question_locks:
-            self._question_locks[loop] = asyncio.Lock()
-        async with self._question_locks[loop]:
-            if budget.stopped:
-                raise FreeQuotaError(budget.stopped)
-            return await super()._run_individual_question_with_error_propagation(
-                question
-            )
+        limiter = self._concurrency_limiter_loops.get(loop)
+        if limiter is None:
+            limiter = asyncio.Semaphore(self._max_concurrent_questions)
+            self._concurrency_limiter_loops[loop] = limiter
+        self._concurrency_limiter = limiter
+        return await super()._run_individual_question_with_error_propagation(question)
 
     async def run_research(self, question: MetaculusQuestion) -> str:
-        researcher = self.get_llm("researcher")
-        if not isinstance(researcher, FreeGeminiLlm):
-            return await self._run_custom_research(question)
-
         async with self._concurrency_limiter:
-            try:
-                research = await KeenableSearcher(
-                    max_results=6, timeout_seconds=20
-                ).invoke(question.question_text)
-                if research and research != "No Keenable search results found.":
-                    logger.info("Found free web research for URL %s", question.page_url)
-                    return research[:12000]
-                logger.warning("Free web search returned no results.")
-            except Exception as e:
-                logger.warning(
-                    "Free web search failed (%s); falling back to Gemini without web search.",
-                    type(e).__name__,
-                )
-
-            try:
-                prompt = self._get_research_prompt(question, researcher)
-                return await researcher.invoke(
-                    prompt
-                    + "\nYou do not have live web search for this request. "
-                    + "Clearly distinguish known facts from uncertain information."
-                )
-            except FreeQuotaError:
-                raise
-            except Exception as e:
-                logger.warning(
-                    "Fallback research failed (%s); forecasting without research.",
-                    type(e).__name__,
-                )
-                return ""
+            utility_llm = self.get_llm("utility", "llm")
+            research = await run_free_multi_source_research(question, utility_llm)
+            logger.info(
+                "Found multi-source research for URL %s (%d chars)",
+                question.page_url,
+                len(research),
+            )
+            return sanitize_markdown_headings(research)
 
     async def summarize_research(
-        self, question: MetaculusQuestion, research: str
+        self,
+        question: MetaculusQuestion,
+        research: str,
     ) -> str:
-        # Keep an excerpt for the report without spending another LLM request.
-        if not self.enable_summarize_research:
-            return "Summarize research was disabled for this run"
-        if not research:
-            return "No research available."
-        if len(research) <= 2000:
-            return research
-        return research[:2000].rsplit(" ", 1)[0] + "..."
+        # Zero-LLM deterministic summary: our research dossier already opens with
+        # '### Executive Summary', so we save 1 Gemini call per question while
+        # keeping full research for forecasting (use_research_summary_to_forecast=False).
+        clean = sanitize_markdown_headings(research)
+        if len(clean) <= 1400:
+            return clean
+        return clean[:1400].rstrip() + "\n\n*(Full multi-source dossier in RESEARCH section below.)*"
 
-
-    ##################################### RESEARCH #####################################
-
-    async def _run_custom_research(self, question: MetaculusQuestion) -> str:
-        async with self._concurrency_limiter:
-            research = ""
-            researcher = self.get_llm("researcher")
-
-            prompt = self._get_research_prompt(question, researcher)
-
-            if isinstance(researcher, GeneralLlm):
-                research = await researcher.invoke(prompt)
-            elif (
-                researcher == "asknews/news-summaries"
-                or researcher == "asknews/deep-research/low-depth"
-                or researcher == "asknews/deep-research/medium-depth"
-                or researcher == "asknews/deep-research/high-depth"
-            ):
-                research = await AskNewsSearcher().call_preconfigured_version(
-                    researcher, prompt
+    async def _aggregate_predictions(
+        self,
+        predictions: list[PredictionTypes],
+        question: MetaculusQuestion,
+    ) -> PredictionTypes:
+        if not predictions:
+            raise ValueError("Cannot aggregate empty list of predictions")
+        try:
+            if isinstance(question, BinaryQuestion):
+                agg = aggregate_and_calibrate_binary(predictions)  # type: ignore[arg-type]
+                logger.info(
+                    "Calibrated binary ensemble for %s: raw=%s -> final=%.4f",
+                    question.page_url,
+                    [round(float(p), 4) for p in predictions],  # type: ignore[arg-type]
+                    agg,
                 )
-            elif researcher.startswith("smart-searcher"):
-                model_name = researcher.removeprefix("smart-searcher/")
-                searcher = SmartSearcher(
-                    model=model_name,
-                    temperature=0,
-                    num_searches_to_run=2,
-                    num_sites_per_search=10,
-                    use_advanced_filters=False,
+                return agg
+            if isinstance(question, MultipleChoiceQuestion):
+                agg = aggregate_and_calibrate_multiple_choice(
+                    predictions, question  # type: ignore[arg-type]
                 )
-                research = await searcher.invoke(prompt)
-            elif researcher == "keenable":
-                research = await KeenableSearcher().invoke(question.question_text)
-            elif not researcher or researcher == "None" or researcher == "no_research":
-                research = ""
-            else:
-                research = await self.get_llm("researcher", "llm").invoke(prompt)
-            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
-            return research
-
-    @staticmethod
-    def _get_research_prompt(
-        question: MetaculusQuestion, researcher: str | GeneralLlm
-    ) -> str:
-        if GeneralLlm.to_model_name(researcher) == "asknews/news-summaries":
-            return question.question_text
-
-        prompt = clean_indents(
-            f"""
-            You are an assistant to a superforecaster.
-            The superforecaster will give you a question they intend to forecast on.
-            To be a great assistant, you generate a concise but detailed rundown of the most relevant news, including if the question would resolve Yes or No based on current information.
-            You do not produce forecasts yourself.
-
-            Question:
-            {question.question_text}
-
-            This question's outcome will be determined by the specific criteria below:
-            {question.resolution_criteria}
-
-            {question.fine_print}
-            """
-        )
-        return prompt
+                logger.info(
+                    "Calibrated MC ensemble for %s: %s",
+                    question.page_url,
+                    agg,
+                )
+                return agg
+            if isinstance(question, (NumericQuestion, DateQuestion)):
+                agg = aggregate_and_calibrate_numeric(
+                    predictions, question  # type: ignore[arg-type]
+                )
+                logger.info(
+                    "Calibrated numeric/date linear-pool ensemble for %s (%d runs)",
+                    question.page_url,
+                    len(predictions),
+                )
+                return agg
+        except Exception as exc:
+            logger.warning(
+                "Custom calibration failed for %s (%s); falling back to default aggregation.",
+                question.page_url,
+                exc,
+            )
+        return await super()._aggregate_predictions(predictions, question)
 
     ##################################### BINARY QUESTIONS #####################################
 
     async def _run_forecast_on_binary(
         self, question: BinaryQuestion, research: str
     ) -> ReasonedPrediction[float]:
+        slot = self._next_forecaster_slot(question)
+        persona_name, persona_guidance = FORECASTER_PERSONAS[slot]
         prompt = clean_indents(
             f"""
-            You are a professional forecaster interviewing for a job.
+            You are a disciplined superforecaster competing in Metaculus FutureEval.
+            Your analytical lens for this run is: **{persona_name}**.
+            {persona_guidance}
 
-            Your interview question is:
+            Question:
             {question.question_text}
 
             Question background:
             {question.background_info}
 
-
-            This question's outcome will be determined by the specific criteria below. These criteria have not yet been satisfied:
+            Resolution criteria (these have NOT yet been satisfied unless explicitly stated):
             {question.resolution_criteria}
 
             {question.fine_print}
 
-
-            Your research assistant says:
+            Multi-source research dossier:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {datetime.now(timezone.utc).strftime("%Y-%m-%d")} (UTC).
 
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The status quo outcome if nothing changed.
-            (c) A brief description of a scenario that results in a No outcome.
-            (d) A brief description of a scenario that results in a Yes outcome.
+            Work through these steps concisely (use ONLY '###' headings, never '#' or '##'):
+            (a) **Time horizon & resolution check**: Exact time remaining until resolution and any fine-print edge cases.
+            (b) **Outside view (Base rate)**: Reference class and historical base-rate probability BEFORE considering today's news.
+            (c) **Inside view & Market signals**: Key updates from latest news and live prediction markets (if relevant). How far should we move from the base rate?
+            (d) **Pre-mortem**: Best scenario for No AND best scenario for Yes (status quo inertia vs. catalyst for change).
+            (e) **Calibration check**: Avoid extreme 0-2% or 98-100% probabilities unless outcome is nearly physically/legally locked in.
 
-            You write your rationale remembering that good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time.
             {self._get_conditional_disclaimer_if_necessary(question)}
 
-            The last thing you write is your final answer as: "Probability: ZZ%", 0-100
+            The last line you write MUST be: "Probability: ZZ%" (0-100, decimals allowed).
             """
         )
-
-        return await self._binary_prompt_to_forecast(question, prompt)
+        return await self._binary_prompt_to_forecast(question, prompt, slot)
 
     async def _binary_prompt_to_forecast(
         self,
         question: BinaryQuestion,
         prompt: str,
+        slot: int = 0,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        llm = self._get_forecaster_llm(slot)
+        reasoning = await llm.invoke(prompt)
+        reasoning = sanitize_markdown_headings(
+            f"### Forecaster Lens: {FORECASTER_PERSONAS[slot][0]} ({llm.model})\n\n{reasoning}"
+        )
+        logger.info("Reasoning for URL %s (slot=%d, model=%s)", question.page_url, slot, llm.model)
         parsing_instructions = clean_indents(
             f"""
             The text given to you is trying to give a probability forecast for a binary question.
@@ -335,9 +280,11 @@ class SpringTemplateBot2027(ForecastBot):
             additional_instructions=parsing_instructions,
         )
         decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
-
         logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
+            "Forecasted URL %s (slot=%d) with prediction: %.4f.",
+            question.page_url,
+            slot,
+            decimal_pred,
         )
         return ReasonedPrediction(prediction_value=decimal_pred, reasoning=reasoning)
 
@@ -346,50 +293,54 @@ class SpringTemplateBot2027(ForecastBot):
     async def _run_forecast_on_multiple_choice(
         self, question: MultipleChoiceQuestion, research: str
     ) -> ReasonedPrediction[PredictedOptionList]:
+        slot = self._next_forecaster_slot(question)
+        persona_name, persona_guidance = FORECASTER_PERSONAS[slot]
         prompt = clean_indents(
             f"""
-            You are a professional forecaster interviewing for a job.
+            You are a disciplined superforecaster competing in Metaculus FutureEval.
+            Your analytical lens for this run is: **{persona_name}**.
+            {persona_guidance}
 
-            Your interview question is:
+            Question:
             {question.question_text}
 
             The options are: {question.options}
 
-
             Background:
             {question.background_info}
 
+            Resolution criteria:
             {question.resolution_criteria}
 
             {question.fine_print}
 
-
-            Your research assistant says:
+            Multi-source research dossier:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {datetime.now(timezone.utc).strftime("%Y-%m-%d")} (UTC).
 
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The status quo outcome if nothing changed.
-            (c) A description of a scenario that results in an unexpected outcome.
+            Work through these steps concisely (use ONLY '###' headings, never '#' or '##'):
+            (a) **Time horizon & resolution check**: Time remaining and exact resolution rules.
+            (b) **Outside view (Base rate)**: Prior distribution across these options before specific news.
+            (c) **Inside view & Market signals**: Evidence and market odds favoring each option.
+            (d) **Surprise check**: Reserve meaningful tail probability for non-favorite options so no plausible option is near 0%.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You write your rationale remembering that (1) good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time, and (2) good forecasters leave some moderate probability on most options to account for unexpected outcomes.
 
-            The last thing you write is your final probabilities for the N options in this order {question.options} as:
-            Option_A: Probability_A
-            Option_B: Probability_B
+            The last thing you write MUST be your final probabilities (summing to 100%) for the N options in this exact order {question.options} as:
+            Option_A: Probability_A%
+            Option_B: Probability_B%
             ...
-            Option_N: Probability_N
+            Option_N: Probability_N%
             """
         )
-        return await self._multiple_choice_prompt_to_forecast(question, prompt)
+        return await self._multiple_choice_prompt_to_forecast(question, prompt, slot)
 
     async def _multiple_choice_prompt_to_forecast(
         self,
         question: MultipleChoiceQuestion,
         prompt: str,
+        slot: int = 0,
     ) -> ReasonedPrediction[PredictedOptionList]:
         parsing_instructions = clean_indents(
             f"""
@@ -401,8 +352,11 @@ class SpringTemplateBot2027(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        llm = self._get_forecaster_llm(slot)
+        reasoning = await llm.invoke(prompt)
+        reasoning = sanitize_markdown_headings(
+            f"### Forecaster Lens: {FORECASTER_PERSONAS[slot][0]} ({llm.model})\n\n{reasoning}"
+        )
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
             output_type=PredictedOptionList,
@@ -410,9 +364,11 @@ class SpringTemplateBot2027(ForecastBot):
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
-
         logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."
+            "Forecasted URL %s (slot=%d) with MC prediction: %s.",
+            question.page_url,
+            slot,
+            predicted_option_list,
         )
         return ReasonedPrediction(
             prediction_value=predicted_option_list, reasoning=reasoning
@@ -423,50 +379,52 @@ class SpringTemplateBot2027(ForecastBot):
     async def _run_forecast_on_numeric(
         self, question: NumericQuestion, research: str
     ) -> ReasonedPrediction[NumericDistribution]:
+        slot = self._next_forecaster_slot(question)
+        persona_name, persona_guidance = FORECASTER_PERSONAS[slot]
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
         prompt = clean_indents(
             f"""
-            You are a professional forecaster interviewing for a job.
+            You are a disciplined superforecaster competing in Metaculus FutureEval.
+            Your analytical lens for this run is: **{persona_name}**.
+            {persona_guidance}
 
-            Your interview question is:
+            Question:
             {question.question_text}
 
             Background:
             {question.background_info}
 
+            Resolution criteria:
             {question.resolution_criteria}
 
             {question.fine_print}
 
             Units for answer: {question.unit_of_measure if question.unit_of_measure else "Not stated (please infer this)"}
 
-            Your research assistant says:
+            Multi-source research dossier:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {datetime.now(timezone.utc).strftime("%Y-%m-%d")} (UTC).
 
             {lower_bound_message}
             {upper_bound_message}
 
             Formatting Instructions:
-            - Please notice the units requested and give your answer in these units (e.g. whether you represent a number as 1,000,000 or 1 million).
-            - Never use scientific notation.
-            - Always start with a smaller number (more negative if negative) and then increase from there. The value for percentile 10 should always be less than the value for percentile 20, and so on.
+            - Notice the exact units requested and give your answer in those units (never scientific notation).
+            - Values MUST strictly increase from Percentile 10 (lowest) to Percentile 90 (highest).
+            - CRITICAL CALIBRATION RULE: LLM forecasters lose the most points on numeric and discrete questions by making their 10th-90th percentile interval too narrow. Deliberately widen your 10th and 90th percentiles to account for historical volatility, regime shifts, and unknown unknowns!
 
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The outcome if nothing changed.
-            (c) The outcome if the current trend continued.
-            (d) The expectations of experts and markets.
-            (e) A brief description of an unexpected scenario that results in a low outcome.
-            (f) A brief description of an unexpected scenario that results in a high outcome.
+            Work through these steps concisely (use ONLY '###' headings, never '#' or '##'):
+            (a) **Time horizon & units check**: Time remaining and exact resolution metric/units.
+            (b) **Outside view (Historical range & volatility)**: Recent actual values, status quo, and typical historical variation over this horizon.
+            (c) **Inside view & Market/Expert consensus**: Current trend and market expectations.
+            (d) **Tail scenarios**: Concrete low-tail scenario (below P10) and high-tail scenario (above P90).
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
 
-            The last thing you write is your final answer as:
+            The last thing you write MUST be:
             "
             Percentile 10: XX (lowest number value)
             Percentile 20: XX
@@ -477,15 +435,19 @@ class SpringTemplateBot2027(ForecastBot):
             "
             """
         )
-        return await self._numeric_prompt_to_forecast(question, prompt)
+        return await self._numeric_prompt_to_forecast(question, prompt, slot)
 
     async def _numeric_prompt_to_forecast(
         self,
         question: NumericQuestion,
         prompt: str,
+        slot: int = 0,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        llm = self._get_forecaster_llm(slot)
+        reasoning = await llm.invoke(prompt)
+        reasoning = sanitize_markdown_headings(
+            f"### Forecaster Lens: {FORECASTER_PERSONAS[slot][0]} ({llm.model})\n\n{reasoning}"
+        )
         parsing_instructions = clean_indents(
             f"""
             The text given to you is trying to give a forecast distribution for a numeric question.
@@ -494,7 +456,7 @@ class SpringTemplateBot2027(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             - When parsing the text, please make sure to give the values (the ones assigned to percentiles) in terms of the correct units.
             - The units for the forecast are: {question.unit_of_measure}
-            - Your work will be shown publicly with these units stated verbatim after the numbers your parse.
+            - Your work will be shown publicly with these units stated verbatim after the numbers you parse.
             - As an example, someone else guessed that the answer will be between {question.lower_bound} {question.unit_of_measure} and {question.upper_bound} {question.unit_of_measure}, so the numbers parsed from an answer like this would be verbatim "{question.lower_bound}" and "{question.upper_bound}".
             - If the answer doesn't give the answer in the correct units, you should parse it in the right units. For instance if the answer gives numbers as $500,000,000 and units are "B $" then you should parse the answer as 0.5 (since $500,000,000 is $0.5 billion).
             - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
@@ -510,7 +472,10 @@ class SpringTemplateBot2027(ForecastBot):
         )
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
+            "Forecasted URL %s (slot=%d) with numeric percentiles: %s.",
+            question.page_url,
+            slot,
+            prediction.declared_percentiles,
         )
         return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
 
@@ -519,49 +484,49 @@ class SpringTemplateBot2027(ForecastBot):
     async def _run_forecast_on_date(
         self, question: DateQuestion, research: str
     ) -> ReasonedPrediction[NumericDistribution]:
+        slot = self._next_forecaster_slot(question)
+        persona_name, persona_guidance = FORECASTER_PERSONAS[slot]
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
         prompt = clean_indents(
             f"""
-            You are a professional forecaster interviewing for a job.
+            You are a disciplined superforecaster competing in Metaculus FutureEval.
+            Your analytical lens for this run is: **{persona_name}**.
+            {persona_guidance}
 
-            Your interview question is:
+            Question:
             {question.question_text}
 
             Background:
             {question.background_info}
 
+            Resolution criteria:
             {question.resolution_criteria}
 
             {question.fine_print}
 
-            Your research assistant says:
+            Multi-source research dossier:
             {research}
 
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            Today is {datetime.now(timezone.utc).strftime("%Y-%m-%d")} (UTC).
 
             {lower_bound_message}
             {upper_bound_message}
 
             Formatting Instructions:
-            - This is a date question, and as such, the answer must be expressed in terms of dates.
-            - The dates must be written in the format of YYYY-MM-DD. If hours matter, please append the date with the hour in UTC and military time: YYYY-MM-DDTHH:MM:SSZ. No other formatting is allowed.
-            - Always start with a lower date chronologically and then increase from there.
-            - Do NOT forget this. The dates must be written in chronological order starting at the earliest time at percentile 10 and increasing from there.
+            - Express all percentiles as dates in YYYY-MM-DD format (append THH:MM:SSZ only if hours matter).
+            - Dates MUST strictly increase chronologically from Percentile 10 (earliest) to Percentile 90 (latest).
+            - CRITICAL CALIBRATION RULE: Deliberately account for planning fallacy and delays—set wide P10-P90 intervals!
 
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The outcome if nothing changed.
-            (c) The outcome if the current trend continued.
-            (d) The expectations of experts and markets.
-            (e) A brief description of an unexpected scenario that results in a low outcome.
-            (f) A brief description of an unexpected scenario that results in a high outcome.
+            Work through these steps concisely (use ONLY '###' headings, never '#' or '##'):
+            (a) **Outside view (Base rate of timelines)**: How long similar milestones/events historically take, including typical delays.
+            (b) **Inside view & Market/Expert consensus**: Announced schedules vs. real execution momentum.
+            (c) **Tail scenarios**: Early surprise (P10) and major delay / slippage (P90).
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
 
-            The last thing you write is your final answer as:
+            The last thing you write MUST be:
             "
             Percentile 10: YYYY-MM-DD (oldest date)
             Percentile 20: YYYY-MM-DD
@@ -572,16 +537,19 @@ class SpringTemplateBot2027(ForecastBot):
             "
             """
         )
-        forecast = await self._date_prompt_to_forecast(question, prompt)
-        return forecast
+        return await self._date_prompt_to_forecast(question, prompt, slot)
 
     async def _date_prompt_to_forecast(
         self,
         question: DateQuestion,
         prompt: str,
+        slot: int = 0,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        llm = self._get_forecaster_llm(slot)
+        reasoning = await llm.invoke(prompt)
+        reasoning = sanitize_markdown_headings(
+            f"### Forecaster Lens: {FORECASTER_PERSONAS[slot][0]} ({llm.model})\n\n{reasoning}"
+        )
         parsing_instructions = clean_indents(
             f"""
             The text given to you is trying to give a forecast distribution for a date question.
@@ -589,7 +557,7 @@ class SpringTemplateBot2027(ForecastBot):
             {self._create_single_distribution_parsing_message(question)}
             {self._create_resolved_question_parsing_message()}
             - As an example, someone else guessed that the answer will be between {question.lower_bound} and {question.upper_bound}, so the numbers parsed from an answer like this would be verbatim "{question.lower_bound}" and "{question.upper_bound}".
-            - The output is given as dates/times please format it into a valid datetime parsable string. Assume midnight UTC if no hour is given.
+            - Format dates/times into valid datetime parsable strings. Assume midnight UTC if no hour is given.
             - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
             """
         )
@@ -600,7 +568,6 @@ class SpringTemplateBot2027(ForecastBot):
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
-
         percentile_list = [
             Percentile(
                 percentile=percentile.percentile,
@@ -610,7 +577,10 @@ class SpringTemplateBot2027(ForecastBot):
         ]
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
+            "Forecasted URL %s (slot=%d) with date percentiles: %s.",
+            question.page_url,
+            slot,
+            prediction.declared_percentiles,
         )
         return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
 
@@ -636,14 +606,16 @@ class SpringTemplateBot2027(ForecastBot):
         self, question: NumericQuestion | DateQuestion
     ) -> tuple[str, str]:
         if isinstance(question, NumericQuestion):
-            if question.nominal_upper_bound is not None:
-                upper_bound_number = question.nominal_upper_bound
-            else:
-                upper_bound_number = question.upper_bound
-            if question.nominal_lower_bound is not None:
-                lower_bound_number = question.nominal_lower_bound
-            else:
-                lower_bound_number = question.lower_bound
+            upper_bound_number = (
+                question.nominal_upper_bound
+                if question.nominal_upper_bound is not None
+                else question.upper_bound
+            )
+            lower_bound_number = (
+                question.nominal_lower_bound
+                if question.nominal_lower_bound is not None
+                else question.lower_bound
+            )
             unit_of_measure = question.unit_of_measure
         elif isinstance(question, DateQuestion):
             upper_bound_number = question.upper_bound.date().isoformat()
@@ -680,17 +652,19 @@ class SpringTemplateBot2027(ForecastBot):
         no_info, full_research = await self._get_question_prediction_info(
             question.question_no, full_research, "no"
         )
-        full_reasoning = clean_indents(
-            f"""
-            ## Parent Question Reasoning
-            {parent_info.reasoning}
-            ## Child Question Reasoning
-            {child_info.reasoning}
-            ## Yes Question Reasoning
-            {yes_info.reasoning}
-            ## No Question Reasoning
-            {no_info.reasoning}
-        """
+        full_reasoning = sanitize_markdown_headings(
+            clean_indents(
+                f"""
+                ### Parent Question Reasoning
+                {parent_info.reasoning}
+                ### Child Question Reasoning
+                {child_info.reasoning}
+                ### Yes Question Reasoning
+                {yes_info.reasoning}
+                ### No Question Reasoning
+                {no_info.reasoning}
+                """
+            )
         )
         full_prediction = ConditionalPrediction(
             parent=parent_info.prediction_value,  # type: ignore
@@ -713,7 +687,6 @@ class SpringTemplateBot2027(ForecastBot):
             and previous_forecasts
             and question_type not in self.force_reforecast_in_conditional
         ):
-            # TODO: add option to not affirm current parent/child forecasts, create new forecast
             previous_forecast = previous_forecasts[-1]
             current_utc_time = datetime.now(timezone.utc)
             if (
@@ -743,7 +716,7 @@ class SpringTemplateBot2027(ForecastBot):
             f"""
             {research}
             ---
-            ## {question_type} Question Information
+            ### {question_type} Question Information
             You have previously forecasted the {question_type} Question to the value: {DataOrganizer.get_readable_prediction(reasoning.prediction_value)}
             This is relevant information for your current forecast, but it is NOT your current forecast, but previous forecasting information that is relevant to your current forecast.
             The reasoning for the {question_type} Question was as such:
@@ -786,47 +759,47 @@ if __name__ == "__main__":
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
-    parser = argparse.ArgumentParser(description="Run the template forecasting bot")
+    litellm_logger = logging.getLogger("LiteLLM")
+    litellm_logger.setLevel(logging.WARNING)
+    litellm_logger.propagate = False
+
+    parser = argparse.ArgumentParser(
+        description="Run the serginbot FutureEval Spring 2027 forecasting bot"
+    )
     parser.add_argument(
         "--mode",
         type=str,
         choices=["tournament", "metaculus_cup", "test_questions"],
         default="tournament",
-        help="What to forecast on (default: tournament)",
+        help="Specify the run mode (default: tournament)",
     )
     args = parser.parse_args()
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
 
-    check_environment(strict=True)
+    check_environment(run_mode)
     publish_to_metaculus = True
-    print_startup_banner(run_mode, will_publish=publish_to_metaculus)
+    print_startup_banner(run_mode, publish_to_metaculus)
 
-    # All LLM roles default to the free-tier Gemini API.
+    TOURNAMENT_URLS = {
+        "tournament": "https://www.metaculus.com/tournament/spring-futureeval-2027/",
+        "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup/",
+        "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
+    }
+
     template_bot = SpringTemplateBot2027(
         research_reports_per_question=1,
-        predictions_per_research_report=2,
+        predictions_per_research_report=3,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
+        llms=SpringTemplateBot2027._llm_config_defaults(),
     )
 
-    # Per-mode tournament URL shown in the summary banner footer. These
-    # piggyback on the forecasting_tools SDK constants and need updating
-    # whenever those rotate seasons.
-    TOURNAMENT_URLS = {
-        "tournament": "https://www.metaculus.com/tournament/spring-futureeval-2027/",
-        "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup-spring-2027/",
-        "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
-    }
-
-    # Dispatch on mode. Each branch produces a list of ForecastReport (or
-    # exceptions, since return_exceptions=True) which then flows into the
-    # summary printers below.
     client = MetaculusClient()
     if run_mode == "tournament":
-        # MiniBench questions are short-lived, so forecast on those first.
+        # Forecast on MiniBench first, then the Spring 2027 seasonal tournament.
         minibench_reports = asyncio.run(
             template_bot.forecast_on_tournament(
                 client.CURRENT_MINIBENCH_ID, return_exceptions=True
@@ -839,11 +812,6 @@ if __name__ == "__main__":
         )
         forecast_reports = minibench_reports + seasonal_tournament_reports
     elif run_mode == "metaculus_cup":
-        # The Metaculus Cup may be uninitialized near the start of a season
-        # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
-        # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
-        # targets here.
-        # Avoid spending free quota reforecasting every open Cup question.
         template_bot.skip_previously_forecasted_questions = True
         forecast_reports = asyncio.run(
             template_bot.forecast_on_tournament(
@@ -851,18 +819,14 @@ if __name__ == "__main__":
             )
         )
     elif run_mode == "test_questions":
-        # The bot-testing-area tournament contains all question types and is
-        # the recommended target for smoke-testing your bot.
-        # https://www.metaculus.com/tournament/bot-testing-area/
         template_bot.skip_previously_forecasted_questions = False
-        # Test one question of each type to conserve the free daily quota.
         available = client.get_all_open_questions_from_tournament("bot-testing-area")
         test_questions = select_test_questions(available)
         forecast_reports = asyncio.run(
             template_bot.forecast_questions(test_questions, return_exceptions=True)
         )
 
-    logger.info("Gemini requests made during this run: %s", budget.requests)
+    logger.info("Gemini request breakdown: %s", budget.summary())
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
         forecast_reports,
