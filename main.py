@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import weakref
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -41,6 +42,7 @@ from forecasting_tools import (
     structure_output,
 )
 from integrations.keenable_searcher import KeenableSearcher
+from gemini_free import FreeGeminiLlm, FreeQuotaError, budget
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
@@ -86,14 +88,13 @@ class SpringTemplateBot2027(ForecastBot):
         ...
         llms={  # choose your model names or GeneralLlm llms here, otherwise defaults will be chosen for you
             "default": GeneralLlm(
-                model="openrouter/anthropic/claude-opus-5.5", # "openrouter/openai/gpt-6-sol", etc (see docs for litellm)
-                temperature=0.3,
+                model="gemini/gemini-3.5-flash-lite", # (see docs for litellm)
                 timeout=160,
                 allowed_tries=2,
             ),
-            "summarizer": "openrouter/anthropic/claude-haiku-5.5",
+            "summarizer": "gemini/gemini-3.5-flash-lite",
             "researcher": "asknews/news-summaries",
-            "parser": "openrouter/anthropic/claude-haiku-5.5",
+            "parser": "gemini/gemini-3.5-flash-lite",
         },
     )
     ```
@@ -118,18 +119,98 @@ class SpringTemplateBot2027(ForecastBot):
     ) # Allows 1 request per second on average with a burst of 2 requests initially. Set this as a class variable
     await self.rate_limiter.wait_till_able_to_acquire_resources(1) # 1 because it's consuming 1 request (use more if you are adding a token limit)
     ```
-    Additionally OpenRouter has large rate limits immediately on account creation
+    FreeGeminiLlm paces requests across all roles to stay within free-tier limits.
     """
 
     _max_concurrent_questions = (
         1  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
-    _structure_output_validation_samples = 2
+    _structure_output_validation_samples = 1
+    _question_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+    def __init__(self, **kwargs):
+        # All roles use Gemini, including when the bot is constructed directly.
+        kwargs.setdefault(
+            "llms",
+            {
+                role: FreeGeminiLlm()
+                for role in ("default", "summarizer", "researcher", "parser")
+            },
+        )
+        super().__init__(**kwargs)
+
+    @classmethod
+    def _llm_config_defaults(cls):
+        return {
+            role: FreeGeminiLlm()
+            for role in ("default", "summarizer", "researcher", "parser")
+        }
+
+    async def _run_individual_question_with_error_propagation(self, question):
+        # Finish and publish one question before starting the next one.
+        loop = asyncio.get_running_loop()
+        if loop not in self._question_locks:
+            self._question_locks[loop] = asyncio.Lock()
+        async with self._question_locks[loop]:
+            if budget.stopped:
+                raise FreeQuotaError(budget.stopped)
+            return await super()._run_individual_question_with_error_propagation(
+                question
+            )
+
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        researcher = self.get_llm("researcher")
+        if not isinstance(researcher, FreeGeminiLlm):
+            return await self._run_custom_research(question)
+
+        async with self._concurrency_limiter:
+            try:
+                research = await KeenableSearcher(
+                    max_results=6, timeout_seconds=20
+                ).invoke(question.question_text)
+                if research and research != "No Keenable search results found.":
+                    logger.info("Found free web research for URL %s", question.page_url)
+                    return research[:12000]
+                logger.warning("Free web search returned no results.")
+            except Exception as e:
+                logger.warning(
+                    "Free web search failed (%s); falling back to Gemini without web search.",
+                    type(e).__name__,
+                )
+
+            try:
+                prompt = self._get_research_prompt(question, researcher)
+                return await researcher.invoke(
+                    prompt
+                    + "\nYou do not have live web search for this request. "
+                    + "Clearly distinguish known facts from uncertain information."
+                )
+            except FreeQuotaError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    "Fallback research failed (%s); forecasting without research.",
+                    type(e).__name__,
+                )
+                return ""
+
+    async def summarize_research(
+        self, question: MetaculusQuestion, research: str
+    ) -> str:
+        # Keep an excerpt for the report without spending another LLM request.
+        if not self.enable_summarize_research:
+            return "Summarize research was disabled for this run"
+        if not research:
+            return "No research available."
+        if len(research) <= 2000:
+            return research
+        return research[:2000].rsplit(" ", 1)[0] + "..."
+
 
     ##################################### RESEARCH #####################################
 
-    async def run_research(self, question: MetaculusQuestion) -> str:
+    async def _run_custom_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
             research = ""
             researcher = self.get_llm("researcher")
@@ -686,6 +767,19 @@ class SpringTemplateBot2027(ForecastBot):
         )
 
 
+def select_test_questions(
+    questions: list[MetaculusQuestion],
+) -> list[MetaculusQuestion]:
+    selected: list[MetaculusQuestion] = []
+    seen: set[str] = set()
+    for question in questions:
+        kind = type(question).__name__
+        if kind not in seen:
+            seen.add(kind)
+            selected.append(question)
+    return selected
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
@@ -707,28 +801,15 @@ if __name__ == "__main__":
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. The `llms=` block below is commented out to use
-    # whichever default models forecasting-tools picks based on your env vars;
-    # uncomment and edit to pin specific models.
+    # All LLM roles default to the free-tier Gemini API.
     template_bot = SpringTemplateBot2027(
         research_reports_per_question=1,
-        predictions_per_research_report=5,
+        predictions_per_research_report=2,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/anthropic/claude-opus-5.5",
-        #         temperature=0.3,
-        #         timeout=160,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openrouter/anthropic/claude-haiku-5.5",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openrouter/anthropic/claude-haiku-5.5",
-        # },
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
@@ -745,23 +826,25 @@ if __name__ == "__main__":
     # summary printers below.
     client = MetaculusClient()
     if run_mode == "tournament":
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.FE_SPRING_2027_ID, return_exceptions=True
-            )
-        )
+        # MiniBench questions are short-lived, so forecast on those first.
         minibench_reports = asyncio.run(
             template_bot.forecast_on_tournament(
                 client.CURRENT_MINIBENCH_ID, return_exceptions=True
             )
         )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
+        seasonal_tournament_reports = asyncio.run(
+            template_bot.forecast_on_tournament(
+                client.FE_SPRING_2027_ID, return_exceptions=True
+            )
+        )
+        forecast_reports = minibench_reports + seasonal_tournament_reports
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
         # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
         # targets here.
-        template_bot.skip_previously_forecasted_questions = False
+        # Avoid spending free quota reforecasting every open Cup question.
+        template_bot.skip_previously_forecasted_questions = True
         forecast_reports = asyncio.run(
             template_bot.forecast_on_tournament(
                 client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
@@ -772,12 +855,14 @@ if __name__ == "__main__":
         # the recommended target for smoke-testing your bot.
         # https://www.metaculus.com/tournament/bot-testing-area/
         template_bot.skip_previously_forecasted_questions = False
+        # Test one question of each type to conserve the free daily quota.
+        available = client.get_all_open_questions_from_tournament("bot-testing-area")
+        test_questions = select_test_questions(available)
         forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                "bot-testing-area", return_exceptions=True
-            )
+            template_bot.forecast_questions(test_questions, return_exceptions=True)
         )
 
+    logger.info("Gemini requests made during this run: %s", budget.requests)
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
         forecast_reports,
