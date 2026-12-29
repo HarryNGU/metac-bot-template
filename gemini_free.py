@@ -14,32 +14,38 @@ from forecasting_tools.ai_models.resource_managers.hard_limit_manager import (
 
 logger = logging.getLogger(__name__)
 
-# High-volume free-tier utility model (~500 RPD free on Google AI Studio).
-UTILITY_GEMINI_MODEL = "gemini/gemini-3.5-flash-lite"
-# Kept for backwards compatibility with any external imports.
+# Multi-model free-tier utility pool: each flash-lite model has its own free RPD
+# quota on Google AI Studio, tripling daily utility capacity and giving instant
+# failover on transient 503 high-demand errors.
+UTILITY_MODEL_CHAIN: tuple[str, ...] = (
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.1-flash-lite",
+    "gemini/gemini-2.5-flash-lite",
+)
+UTILITY_GEMINI_MODEL = UTILITY_MODEL_CHAIN[0]
 FREE_GEMINI_MODEL = UTILITY_GEMINI_MODEL
 
 # Distinct free-tier frontier/flagship Flash models. Each has its own separate
-# free-tier RPD quota (~20 RPD/model on Google AI Studio), giving ~60-80 free
-# frontier forecast calls per day across the pool while automatically falling
-# back on daily RPD exhaustion, 503 high-demand spikes, or timeouts.
+# free-tier RPD quota (~10-20 RPD/model on Google AI Studio), giving ~40-80 free
+# frontier forecast calls per day across the pool, with seamless fallback to the
+# flash-lite utility pool on daily RPD exhaustion, 503 spikes, or timeouts.
 FORECASTER_MODEL_CHAINS: tuple[tuple[str, ...], ...] = (
     (
         "gemini/gemini-helium",
         "gemini/gemini-3.6-flash",
         "gemini/gemini-3.8-flash",
-        UTILITY_GEMINI_MODEL,
+        *UTILITY_MODEL_CHAIN,
     ),
     (
         "gemini/gemini-4-hydrogen",
         "gemini/gemini-3.6-flash",
         "gemini/gemini-3.8-flash",
-        UTILITY_GEMINI_MODEL,
+        *UTILITY_MODEL_CHAIN,
     ),
     (
         "gemini/gemini-3.6-flash",
         "gemini/gemini-3.8-flash",
-        UTILITY_GEMINI_MODEL,
+        *UTILITY_MODEL_CHAIN,
     ),
 )
 
@@ -82,7 +88,7 @@ class RequestBudget:
             if model in self.disabled_models or model in excluded:
                 continue
             if (
-                model != UTILITY_GEMINI_MODEL
+                model not in UTILITY_MODEL_CHAIN
                 and self.requests_by_model.get(model, 0) >= FRONTIER_SOFT_CAP_PER_RUN
             ):
                 self.disable_model(
@@ -127,12 +133,11 @@ class FreeGeminiLlm(GeneralLlm):
                 slot % len(FORECASTER_MODEL_CHAINS)
             ]
         else:
-            self.model_chain = (UTILITY_GEMINI_MODEL,)
+            self.model_chain = UTILITY_MODEL_CHAIN
 
         kwargs: dict[str, Any] = {}
         key = os.getenv("GEMINI_API_KEY", "").strip()
         if key:
-            # Explicitly use GEMINI_API_KEY even if GOOGLE_API_KEY is also set.
             kwargs["api_key"] = key
 
         super().__init__(
@@ -208,7 +213,6 @@ class FreeGeminiLlm(GeneralLlm):
                 litellm.PermissionDeniedError,
                 litellm.BadRequestError,
             ) as e:
-                # Model may not exist on this key/tier; disable it and fall back.
                 budget.disable_model(chosen, f"{type(e).__name__}: {str(e)[:160]}")
                 if budget.pick_available_model(self.model_chain, exclude=skipped_for_call) is not None:
                     continue
@@ -225,8 +229,6 @@ class FreeGeminiLlm(GeneralLlm):
                 litellm.InternalServerError,
                 litellm.APIConnectionError,
             ) as e:
-                # Transient high-demand 503 or timeout: fail over to the next
-                # model in the chain for this request without disabling permanently.
                 skipped_for_call.add(chosen)
                 next_model = budget.pick_available_model(
                     self.model_chain, exclude=skipped_for_call
@@ -250,7 +252,6 @@ class FreeGeminiLlm(GeneralLlm):
                         "Remaining questions will be retried after midnight Pacific."
                     )
                     raise FreeQuotaError(budget.stopped) from e
-                # Per-minute RPM limit: back off and let GeneralLlm retry.
                 budget.next_request = max(
                     budget.next_request, time.monotonic() + 60.0
                 )

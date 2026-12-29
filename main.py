@@ -1,4 +1,5 @@
 import argparse
+import re
 import asyncio
 import logging
 import weakref
@@ -266,20 +267,26 @@ class SpringTemplateBot2027(ForecastBot):
             f"### Forecaster Lens: {FORECASTER_PERSONAS[slot][0]} ({llm.model})\n\n{reasoning}"
         )
         logger.info("Reasoning for URL %s (slot=%d, model=%s)", question.page_url, slot, llm.model)
-        parsing_instructions = clean_indents(
-            f"""
-            The text given to you is trying to give a probability forecast for a binary question.
-            {self._create_resolved_question_parsing_message()}
-            """
-        )
-        binary_prediction: BinaryPrediction = await structure_output(
-            reasoning,
-            BinaryPrediction,
-            model=self.get_llm("parser", "llm"),
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
-        decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
+        # Fast deterministic regex parse first (saves 1 LLM call per binary forecast).
+        matches = re.findall(r"Probability\s*:\s*(\d+(?:\.\d+)?)\s*%", reasoning, re.IGNORECASE)
+        if matches:
+            pct = float(matches[-1])
+            decimal_pred = max(0.01, min(0.99, pct / 100.0))
+        else:
+            parsing_instructions = clean_indents(
+                f"""
+                The text given to you is trying to give a probability forecast for a binary question.
+                {self._create_resolved_question_parsing_message()}
+                """
+            )
+            binary_prediction: BinaryPrediction = await structure_output(
+                reasoning,
+                BinaryPrediction,
+                model=self.get_llm("parser", "llm"),
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=parsing_instructions,
+            )
+            decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
         logger.info(
             "Forecasted URL %s (slot=%d) with prediction: %.4f.",
             question.page_url,

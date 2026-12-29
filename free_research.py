@@ -262,21 +262,18 @@ async def run_free_multi_source_research(
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     q_keywords = _extract_keywords(question.question_text)
 
-    # Step 1: Generate 3 focused search queries (1 fast flash-lite call).
-    query_prompt = clean_indents(
-        f"""
-        You are preparing web research for a forecasting question. Today is {today}.
-        Question: {question.question_text}
-        Resolution criteria (excerpt): {(question.resolution_criteria or '')[:450]}
-
-        Return EXACTLY 3 lines, no extra text:
-        NEWS: <concise 5-9 word web/news query for latest developments as of {today}>
-        MARKET: <short 3-5 word core entity/event phrase to search prediction markets>
-        BASE_RATE: <concise 5-8 word query for historical base rates, statistics, or background>
-        """
-    )
-    raw_queries = await utility_llm.invoke(query_prompt)
-    queries = _parse_queries_from_llm(raw_queries, question.question_text)
+    # Step 1: Build 3 targeted search queries deterministically (0 LLM calls,
+    # conserving free-tier RPD for synthesis and frontier forecasting).
+    clean_title = re.sub(r"[?!.,;:()\[\]\"\']", " ", question.question_text)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip()
+    sig_words = [
+        w for w in clean_title.split()
+        if w.lower() not in STOPWORDS and len(w) > 2
+    ]
+    news_q = " ".join((sig_words[:8] or clean_title.split()[:8])) + f" {today[:4]}"
+    market_q = " ".join((sig_words[:5] or clean_title.split()[:5]))
+    base_q = " ".join((sig_words[:6] or clean_title.split()[:6])) + " history statistics"
+    queries = {"news": news_q[:130], "market": market_q[:90], "base_rate": base_q[:120]}
     logger.info("Research queries for %s: %s", question.page_url, queries)
 
     # Step 2: Run all 6 free keyless sources concurrently.
@@ -339,5 +336,13 @@ async def run_free_multi_source_research(
         ### Key Uncertainties & Resolution Traps (edge cases in resolution criteria)
         """
     )
-    dossier = await utility_llm.invoke(synth_prompt)
-    return sanitize_markdown_headings(dossier)
+    try:
+        dossier = await utility_llm.invoke(synth_prompt)
+        return sanitize_markdown_headings(dossier)
+    except Exception as exc:
+        logger.warning(
+            "Research synthesis failed (%s); using raw 6-source dossier directly.",
+            type(exc).__name__,
+        )
+        fallback = f"### Executive Summary\nMulti-source raw research retrieved on {today} (synthesis skipped due to {type(exc).__name__}).\n\n{raw_bundle[:6000]}"
+        return sanitize_markdown_headings(fallback)
