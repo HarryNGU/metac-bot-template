@@ -22,23 +22,23 @@ FREE_GEMINI_MODEL = UTILITY_GEMINI_MODEL
 # Distinct free-tier frontier/flagship Flash models. Each has its own separate
 # free-tier RPD quota (~20 RPD/model on Google AI Studio), giving ~60-80 free
 # frontier forecast calls per day across the pool while automatically falling
-# back to flash-lite if a model hits its daily cap or is unavailable.
+# back on daily RPD exhaustion, 503 high-demand spikes, or timeouts.
 FORECASTER_MODEL_CHAINS: tuple[tuple[str, ...], ...] = (
     (
         "gemini/gemini-helium",
-        "gemini/gemini-3.8-flash",
         "gemini/gemini-3.6-flash",
+        "gemini/gemini-3.8-flash",
         UTILITY_GEMINI_MODEL,
     ),
     (
         "gemini/gemini-4-hydrogen",
-        "gemini/gemini-3.8-flash",
         "gemini/gemini-3.6-flash",
+        "gemini/gemini-3.8-flash",
         UTILITY_GEMINI_MODEL,
     ),
     (
-        "gemini/gemini-3.8-flash",
         "gemini/gemini-3.6-flash",
+        "gemini/gemini-3.8-flash",
         UTILITY_GEMINI_MODEL,
     ),
 )
@@ -72,9 +72,14 @@ class RequestBudget:
             self.disabled_models[model] = reason
             logger.warning("Disabling model %s for rest of run: %s", model, reason)
 
-    def pick_available_model(self, chain: tuple[str, ...]) -> str | None:
+    def pick_available_model(
+        self,
+        chain: tuple[str, ...],
+        exclude: set[str] | None = None,
+    ) -> str | None:
+        excluded = exclude or set()
         for model in chain:
-            if model in self.disabled_models:
+            if model in self.disabled_models or model in excluded:
                 continue
             if (
                 model != UTILITY_GEMINI_MODEL
@@ -112,7 +117,7 @@ def _is_daily_rate_limit(exc: Exception) -> bool:
 
 
 class FreeGeminiLlm(GeneralLlm):
-    """Quota-aware free-tier Gemini client with per-model fallback chains."""
+    """Quota-aware free-tier Gemini client with per-model & transient fallback chains."""
 
     def __init__(self, role: str = "utility", slot: int = 0) -> None:
         self.role = role
@@ -133,13 +138,14 @@ class FreeGeminiLlm(GeneralLlm):
         super().__init__(
             model=self.model_chain[0],
             temperature=None,
-            timeout=180,
+            timeout=90,
             allowed_tries=2,
             num_retries=0,
             **kwargs,
         )
 
     async def _call_litellm(self, prompt: Any) -> Any:
+        skipped_for_call: set[str] = set()
         while True:
             if budget.stopped:
                 raise FreeQuotaError(budget.stopped)
@@ -156,14 +162,22 @@ class FreeGeminiLlm(GeneralLlm):
                         )
                         raise FreeQuotaError(budget.stopped)
 
-                    chosen = budget.pick_available_model(self.model_chain)
+                    chosen = budget.pick_available_model(
+                        self.model_chain, exclude=skipped_for_call
+                    )
                     if chosen is None:
-                        budget.stopped = (
-                            "All configured free Gemini models are exhausted or "
-                            "unavailable for this run. Remaining questions will be "
-                            "retried after daily quota resets at midnight Pacific."
+                        if budget.pick_available_model(self.model_chain) is None:
+                            budget.stopped = (
+                                "All configured free Gemini models are exhausted or "
+                                "unavailable for this run. Remaining questions will be "
+                                "retried after daily quota resets at midnight Pacific."
+                            )
+                            raise FreeQuotaError(budget.stopped)
+                        raise litellm.ServiceUnavailableError(
+                            message="All fallback models failed transiently for this request.",
+                            llm_provider="gemini",
+                            model=self.model_chain[0],
                         )
-                        raise FreeQuotaError(budget.stopped)
 
                     delay = budget.next_request - time.monotonic()
                     if delay > 0:
@@ -194,9 +208,9 @@ class FreeGeminiLlm(GeneralLlm):
                 litellm.PermissionDeniedError,
                 litellm.BadRequestError,
             ) as e:
-                # Model may not exist on this key/tier; fall back to next model.
+                # Model may not exist on this key/tier; disable it and fall back.
                 budget.disable_model(chosen, f"{type(e).__name__}: {str(e)[:160]}")
-                if budget.pick_available_model(self.model_chain) is not None:
+                if budget.pick_available_model(self.model_chain, exclude=skipped_for_call) is not None:
                     continue
                 if isinstance(e, litellm.PermissionDeniedError):
                     budget.stopped = (
@@ -205,10 +219,31 @@ class FreeGeminiLlm(GeneralLlm):
                     )
                     raise FreeQuotaError(budget.stopped) from e
                 raise
+            except (
+                litellm.ServiceUnavailableError,
+                litellm.Timeout,
+                litellm.InternalServerError,
+                litellm.APIConnectionError,
+            ) as e:
+                # Transient high-demand 503 or timeout: fail over to the next
+                # model in the chain for this request without disabling permanently.
+                skipped_for_call.add(chosen)
+                next_model = budget.pick_available_model(
+                    self.model_chain, exclude=skipped_for_call
+                )
+                if next_model is not None:
+                    logger.warning(
+                        "Transient %s on %s; falling back to %s for this request.",
+                        type(e).__name__,
+                        chosen,
+                        next_model,
+                    )
+                    continue
+                raise
             except litellm.RateLimitError as e:
                 if _is_daily_rate_limit(e):
                     budget.disable_model(chosen, "Daily RPD quota reached")
-                    if budget.pick_available_model(self.model_chain) is not None:
+                    if budget.pick_available_model(self.model_chain, exclude=skipped_for_call) is not None:
                         continue
                     budget.stopped = (
                         "Gemini free-tier daily quota reached across all models. "
